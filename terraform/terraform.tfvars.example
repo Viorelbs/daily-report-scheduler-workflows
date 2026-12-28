@@ -1,0 +1,4 @@
+# Copy to terraform.tfvars (ignored by Git) and fill in.
+project_id       = "your-gcp-project-id"
+sender_email  = "sender@example.com"
+recipient_email = "recipient@example.com"

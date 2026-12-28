@@ -1,0 +1,337 @@
+# Daily report: BigQuery -> CSV in Cloud Storage -> e-mail.
+#
+# Optional arguments (JSON), used for testing:
+#   {"date": "2027-01-05"}          build the report for another day
+#   {"simulate_error": "export"}    503 error on export: retries, then compensation
+#   {"simulate_error": "email"}     wrong API key: the CSV is kept
+
+# ---------- Main orchestrator ----------
+main:
+  params: [input]
+  steps:
+    - default_arguments:
+        switch:
+          - condition: ${input == null}
+            steps:
+              - no_arguments:
+                  assign:
+                    - input: {}
+    - initialize:
+        assign:
+          - execution_id: ${sys.get_env("GOOGLE_CLOUD_WORKFLOW_EXECUTION_ID")}
+          # Yesterday in Romanian time, as YYYY-MM-DD
+          - yesterday: ${text.substring(time.format(sys.now() - 86400, "Europe/Bucharest"), 0, 10)}
+          - report_date: ${default(map.get(input, "date"), yesterday)}
+          - simulate_error: ${default(map.get(input, "simulate_error"), "")}
+          # Names include the execution ID, so runs never delete each other's files
+          - table: ${"report_" + text.replace_all(execution_id, "-", "_")}
+          - file: ${"report-" + report_date + "-" + text.substring(execution_id, 0, 8) + ".csv"}
+          - csv_complete: false
+          - rows: 0
+          - message_id: ""
+          - t_query: 0
+          - t_export: 0
+          - t_start: ${sys.now()}
+    - process:
+        try:
+          steps:
+            - query_step:
+                call: run_query
+                args:
+                  table: ${table}
+                  report_date: ${report_date}
+                result: rows
+            - query_time:
+                assign:
+                  - t_query: ${sys.now()}
+            - export_step:
+                call: export_report
+                args:
+                  table: ${table}
+                  file: ${file}
+                  simulate_error: ${simulate_error}
+            - csv_ready:
+                assign:
+                  - csv_complete: true
+                  - t_export: ${sys.now()}
+            - email_step:
+                call: send_email
+                args:
+                  file: ${file}
+                  report_date: ${report_date}
+                  rows: ${rows}
+                  simulate_error: ${simulate_error}
+                result: message_id
+        except:
+          as: e
+          steps:
+            - compensation_step:
+                call: compensate
+                args:
+                  table: ${table}
+                  file: ${file}
+                  csv_complete: ${csv_complete}
+                  error: ${e}
+            # Raise the error again so the execution is marked FAILED
+            - fail:
+                raise: ${e}
+    - build_result:
+        assign:
+          - t_email: ${sys.now()}
+          - report:
+              message: Report sent
+              report_date: ${report_date}
+              file: ${file}
+              rows: ${rows}
+              message_id: ${message_id}
+              query_seconds: ${t_query - t_start}
+              export_seconds: ${t_export - t_query}
+              email_seconds: ${t_email - t_export}
+    - finalize_step:
+        call: finalize
+        args:
+          table: ${table}
+          report: ${report}
+    - response:
+        return: ${report}
+
+# ---------- 1. BigQuery query ----------
+run_query:
+  params: [table, report_date]
+  steps:
+    - run_query_job:
+        try:
+          # The connector waits for the job to finish
+          call: googleapis.bigquery.v2.jobs.insert
+          args:
+            projectId: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+            body:
+              configuration:
+                query:
+                  query: ${sys.get_env("REPORT_SQL")}
+                  useLegacySql: false
+                  parameterMode: NAMED
+                  queryParameters:
+                    - name: report_date
+                      parameterType:
+                        type: DATE
+                      parameterValue:
+                        value: ${report_date}
+                  destinationTable:
+                    projectId: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+                    datasetId: ${sys.get_env("DATASET")}
+                    tableId: ${table}
+                  # Overwrites the table, so retrying is safe
+                  writeDisposition: WRITE_TRUNCATE
+        retry:
+          predicate: ${is_transient}
+          max_retries: 3
+          backoff:
+            initial_delay: 2
+            max_delay: 30
+            multiplier: 2
+    - get_table_info:
+        call: googleapis.bigquery.v2.tables.get
+        args:
+          projectId: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+          datasetId: ${sys.get_env("DATASET")}
+          tableId: ${table}
+        result: info
+    - return_rows:
+        return: ${int(info.numRows)}
+
+# ---------- 2. Report export: table -> CSV ----------
+export_report:
+  params: [table, file, simulate_error]
+  steps:
+    - prepare:
+        assign:
+          - attempt: 0
+    - export:
+        try:
+          steps:
+            - count_attempt:
+                assign:
+                  - attempt: ${attempt + 1}
+            - log_attempt:
+                call: sys.log
+                args:
+                  text: ${"CSV export, attempt " + string(attempt)}
+                  severity: INFO
+            - simulated_error:
+                switch:
+                  - condition: ${simulate_error == "export"}
+                    steps:
+                      - raise_error:
+                          raise:
+                            code: 503
+                            message: Simulated export error
+            - export_job:
+                call: googleapis.bigquery.v2.jobs.insert
+                args:
+                  projectId: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+                  body:
+                    configuration:
+                      extract:
+                        sourceTable:
+                          projectId: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+                          datasetId: ${sys.get_env("DATASET")}
+                          tableId: ${table}
+                        destinationUris:
+                          - ${"gs://" + sys.get_env("BUCKET") + "/" + file}
+                        destinationFormat: CSV
+        retry:
+          predicate: ${is_transient}
+          max_retries: 3
+          backoff:
+            initial_delay: 2
+            max_delay: 30
+            multiplier: 2
+
+# ---------- 3. E-mail notification (Brevo) ----------
+send_email:
+  params: [file, report_date, rows, simulate_error]
+  steps:
+    - read_csv:
+        call: googleapis.storage.v1.objects.get
+        args:
+          bucket: ${sys.get_env("BUCKET")}
+          object: ${text.url_encode(file)}
+          alt: media
+        result: csv
+    # base64.encode needs bytes; convert the response if it is text
+    - csv_to_bytes:
+        switch:
+          - condition: ${get_type(csv) != "bytes"}
+            steps:
+              - convert:
+                  assign:
+                    - csv: ${text.encode(csv)}
+    - read_api_key:
+        call: googleapis.secretmanager.v1.projects.secrets.versions.accessString
+        args:
+          secret_id: ${sys.get_env("SECRET_ID")}
+        result: api_key
+    - simulated_error:
+        switch:
+          - condition: ${simulate_error == "email"}
+            steps:
+              - break_key:
+                  assign:
+                    - api_key: invalid-key
+    - send:
+        try:
+          call: http.post
+          args:
+            url: https://api.brevo.com/v3/smtp/email
+            timeout: 30
+            headers:
+              api-key: ${api_key}
+            body:
+              sender:
+                email: ${sys.get_env("SENDER_EMAIL")}
+                name: Daily report
+              to:
+                - email: ${sys.get_env("RECIPIENT_EMAIL")}
+              subject: ${"Sales report " + report_date}
+              textContent: ${"The report for " + report_date + " is attached. Rows - " + string(rows)}
+              attachment:
+                - name: ${"report-" + report_date + ".csv"}
+                  content: ${base64.encode(csv)}
+          result: response
+        # Sending is not idempotent: retry only on 429, 503 or a failed connection,
+        # not on a timeout, when the e-mail may already have been sent.
+        retry: ${http.default_retry_non_idempotent}
+    - return_id:
+        return: ${response.body.messageId}
+
+# ---------- Error handling and compensation ----------
+compensate:
+  params: [table, file, csv_complete, error]
+  steps:
+    - log_error:
+        call: sys.log
+        args:
+          json:
+            message: Report failed, starting compensation
+            file: ${file}
+            csv_kept: ${csv_complete}
+            error: ${error}
+          severity: ERROR
+    - clean_up_table:
+        call: delete_table
+        args:
+          table: ${table}
+    # If only the e-mail failed, the CSV is complete and is kept
+    - check_csv:
+        switch:
+          - condition: ${csv_complete}
+            return: CSV kept
+    - delete_csv:
+        try:
+          call: googleapis.storage.v1.objects.delete
+          args:
+            bucket: ${sys.get_env("BUCKET")}
+            object: ${text.url_encode(file)}
+        except:
+          as: e
+          steps:
+            - log_csv:
+                call: sys.log
+                args:
+                  text: ${"CSV not deleted (404 = does not exist). Code - " + json.encode_to_string(map.get(e, "code"))}
+                  severity: WARNING
+
+# ---------- Finalization ----------
+finalize:
+  params: [table, report]
+  steps:
+    - clean_up_table:
+        call: delete_table
+        args:
+          table: ${table}
+    - log_success:
+        call: sys.log
+        args:
+          json: ${report}
+          severity: INFO
+
+# ---------- Helpers ----------
+# A cleanup error is logged but does not hide the original error.
+# Leftover tables expire after 24 hours anyway (set in Terraform).
+delete_table:
+  params: [table]
+  steps:
+    - delete:
+        try:
+          call: googleapis.bigquery.v2.tables.delete
+          args:
+            projectId: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+            datasetId: ${sys.get_env("DATASET")}
+            tableId: ${table}
+        except:
+          as: e
+          steps:
+            - log_table:
+                call: sys.log
+                args:
+                  text: ${"Table not deleted (404 = does not exist). Code - " + json.encode_to_string(map.get(e, "code"))}
+                  severity: WARNING
+
+# Decides whether an error is worth retrying
+is_transient:
+  params: [e]
+  steps:
+    - codes:
+        assign:
+          - transient_codes: [429, 500, 502, 503, 504]
+          - no_tags: []
+          - tags: ${default(map.get(e, "tags"), no_tags)}
+    - decide:
+        switch:
+          - condition: ${map.get(e, "code") in transient_codes}
+            return: true
+          - condition: ${"ConnectionError" in tags or "TimeoutError" in tags}
+            return: true
+    - do_not_retry:
+        return: false
